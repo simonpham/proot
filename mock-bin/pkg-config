@@ -1,0 +1,3 @@
+#!/bin/sh
+# talloc's configure must not find the build machine's libraries.
+exit 1
