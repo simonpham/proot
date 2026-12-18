@@ -56,7 +56,11 @@ for target in aarch64:arm64-v8a armv7a:armeabi-v7a x86_64:x86_64; do
   tar -xzf "$PROOT_SRC" -C "$WORK/proot" --strip-components=1
   (
     cd "$WORK/proot/src"
-    CFLAGS="-I$static/include" LDFLAGS="-L$static/lib" make -s \
+    # 16 KB pages: Android 15 and later run on devices with them, and Play
+    # requires ELF segments aligned to match.
+    CFLAGS="-I$static/include" \
+      LDFLAGS="-L$static/lib -Wl,-z,max-page-size=16384" \
+      LOADER_LDFLAGS="-Wl,-z,max-page-size=16384" make -s \
       CC="$cc" STRIP="$BIN/llvm-strip" OBJCOPY="$BIN/llvm-objcopy" \
       OBJDUMP="$BIN/llvm-objdump" PROOT_UNBUNDLE_LOADER=. proot loader >/dev/null
     out="$HERE/jniLibs/$abi"

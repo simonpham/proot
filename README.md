@@ -23,7 +23,7 @@ On Linux, with the NDK r23c at `~/Android/Sdk/ndk/23.2.8568313` (or `NDK=...`), 
 ./build.sh
 ```
 
-It checks the source tarballs against `src/SHA256SUMS`. For each ABI it builds talloc as a static library, using `talloc-cross-answers.txt` for the checks a cross-compiler can't run, and only waf's `talloc` target, since talloc's own tests need `telldir`, which Android lacks before API 23. It then builds PRoot with its loader kept separate, strips both into `jniLibs/<abi>/` and rewrites `jniLibs.sha256`. `mock-bin/pkg-config` keeps talloc's configure from picking up the build machine's libraries.
+It checks the source tarballs against `src/SHA256SUMS`. For each ABI it builds talloc as a static library, using `talloc-cross-answers.txt` for the checks a cross-compiler can't run, and only waf's `talloc` target, since talloc's own tests need `telldir`, which Android lacks before API 23. It then builds PRoot with its loader kept separate, links both with 16 KB page alignment, which Android 15 and later devices and Play require, strips them into `jniLibs/<abi>/` and rewrites `jniLibs.sha256`. `mock-bin/pkg-config` keeps talloc's configure from picking up the build machine's libraries.
 
 Building the same sources with the same NDK gives the same files. `git diff jniLibs.sha256` shows whether a rebuild changed anything.
 
