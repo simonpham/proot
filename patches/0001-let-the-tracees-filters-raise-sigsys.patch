@@ -1,0 +1,613 @@
+From 8ce6f74d0607ccdb05ae1a95fb913e4756ff6ea7 Mon Sep 17 00:00:00 2001
+From: Simon Pham <simonpham.dn@gmail.com>
+Date: Fri, 1 Jan 2027 03:37:30 +0700
+Subject: [PATCH] Let the seccomp filters of the tracee raise SIGSYS
+
+PRoot took every SIGSYS of a seccomp filter for one of Android's policy, and
+answered the syscall itself. The sandboxes of Firefox and Chromium raise it
+too, to have their own handler do the syscall's work, so the processes that
+draw Firefox's pages crashed.
+
+The two can be told apart: Android's policy returns SECCOMP_RET_TRAP without
+data, which siginfo reports as si_errno, whereas Chromium's code, which
+Firefox uses, numbers its traps from 1.
+
+The handler also has to survive. A filter that raises SIGSYS while the tracee
+blocks it makes the kernel reset its handler, and Android's policy does that in
+each thread and child the C library creates: it calls set_robust_list(2) with
+all signals blocked. So unblock SIGSYS in new tracees whose process has a
+handler for it, and put the handler back when it is lost anyway.
+---
+ src/execve/exit.c     |  10 ++
+ src/syscall/enter.c   |   5 +
+ src/syscall/seccomp.c |  63 +++++++++--
+ src/tracee/event.c    |  14 +++
+ src/tracee/seccomp.c  | 241 ++++++++++++++++++++++++++++++++++++++++++
+ src/tracee/seccomp.h  |   4 +
+ src/tracee/tracee.c   |  23 +++-
+ src/tracee/tracee.h   |  12 +++
+ 8 files changed, 365 insertions(+), 7 deletions(-)
+
+diff --git a/src/execve/exit.c b/src/execve/exit.c
+index abda953..3c31a43 100644
+--- a/src/execve/exit.c
++++ b/src/execve/exit.c
+@@ -502,6 +502,16 @@ void translate_execve_exit(Tracee *tracee)
+ 		talloc_set_name_const(tracee->exe, "$exe");
+ 	}
+ 
++	/* Its signal handlers are gone with the former program.  */
++	if (talloc_reference_count(tracee->sigsys) >= 1) {
++		talloc_unlink(tracee, tracee->sigsys);
++		tracee->sigsys = talloc_zero(tracee, struct sigsys_handler);
++		if (tracee->sigsys == NULL)
++			note(tracee, ERROR, INTERNAL, "can't alloc handler after execve");
++	} else {
++		bzero(tracee->sigsys, sizeof(struct sigsys_handler));
++	}
++
+ 	/* New processes have no heap.  */
+ 	if (talloc_reference_count(tracee->heap) >= 1) {
+ 		talloc_unlink(tracee, tracee->heap);
+diff --git a/src/syscall/enter.c b/src/syscall/enter.c
+index c46b6bc..3f68279 100644
+--- a/src/syscall/enter.c
++++ b/src/syscall/enter.c
+@@ -72,6 +72,7 @@
+ #include "syscall/heap.h"
+ #include "extension/extension.h"
+ #include "execve/execve.h"
++#include "tracee/seccomp.h"
+ #include "tracee/tracee.h"
+ #include "tracee/reg.h"
+ #include "tracee/mem.h"
+@@ -3767,6 +3768,10 @@ int translate_syscall_enter(Tracee *tracee)
+ 		);
+ 		break;
+ 
++	case PR_rt_sigaction:
++		remember_sigsys_handler(tracee);
++		break;
++
+ 	case PR_prctl:
+ 		/* Prevent tracees from setting dumpable flag.
+ 		 * (Otherwise it could break tracee memory access)  */
+diff --git a/src/syscall/seccomp.c b/src/syscall/seccomp.c
+index af0279e..72c9fad 100644
+--- a/src/syscall/seccomp.c
++++ b/src/syscall/seccomp.c
+@@ -33,6 +33,7 @@
+ #include <sys/queue.h>     /* LIST_FOREACH, */
+ #include <sys/types.h>     /* size_t, */
+ #include <talloc.h>        /* talloc_*, */
++#include <signal.h>    /* SIGSYS, */
+ #include <errno.h>         /* E*, */
+ #include <string.h>        /* memcpy(3), */
+ #include <stddef.h>        /* offsetof(3), */
+@@ -121,13 +122,46 @@ static int add_trace_syscall(struct sock_fprog *program, word_t syscall, int fla
+ 	return 0;
+ }
+ 
++/**
++ * Append to @program->filter the statements required to notify PRoot
++ * about rt_sigaction(2), whose number is the given @syscall, but only
++ * when it is about SIGSYS: programs call it a lot for other signals.
++ * This function returns -errno if an error occurred, otherwise 0.
++ */
++static int add_trace_sigsys_handler(struct sock_fprog *program, word_t syscall)
++{
++	/* These bits are the lowest ones on a little-endian machine.  */
++	const size_t signum_offset = offsetof(struct seccomp_data, args[0]);
++
++	if (syscall > UINT32_MAX || signum_offset > UINT32_MAX)
++		return -ERANGE;
++
++	#define LENGTH_TRACE_SIGSYS 5
++	struct sock_filter statements[LENGTH_TRACE_SIGSYS] = {
++		/* Compare the accumulator with the expected syscall:
++		 * skip all the next statements if not equal.  */
++		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, syscall, 0, 4),
++
++		/* Notify the tracer if the signal is SIGSYS.  */
++		BPF_STMT(BPF_LD + BPF_W + BPF_ABS, signum_offset),
++		BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, SIGSYS, 0, 1),
++		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_TRACE),
++		BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_ALLOW)
++	};
++
++	DEBUG_FILTER("FILTER:     trace if syscall == %ld and signal == SIGSYS\n", syscall);
++
++	return add_statements(program, LENGTH_TRACE_SIGSYS, statements);
++}
++
+ /**
+  * Append to @program->filter the statements that allow anything (if
+  * unfiltered).  Note that @nb_traced_syscalls is used to make a
+  * sanity check.  This function returns -errno if an error occurred,
+  * otherwise 0.
+  */
+-static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscalls)
++static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscalls,
++			size_t nb_sigsys_handlers)
+ {
+ 	int status;
+ 
+@@ -144,7 +178,8 @@ static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscall
+ 
+ 	/* Sanity check, see start_arch_section().  */
+ 	if (   talloc_array_length(program->filter) - program->len
+-	    != LENGTH_END_SECTION + nb_traced_syscalls * LENGTH_TRACE_SYSCALL)
++	    != LENGTH_END_SECTION + nb_traced_syscalls * LENGTH_TRACE_SYSCALL
++	       + nb_sigsys_handlers * LENGTH_TRACE_SIGSYS)
+ 		return -ERANGE;
+ 
+ 	return 0;
+@@ -156,12 +191,14 @@ static int end_arch_section(struct sock_fprog *program, size_t nb_traced_syscall
+  * sanity check.  This function returns -errno if an error occurred,
+  * otherwise 0.
+  */
+-static int start_arch_section(struct sock_fprog *program, uint32_t arch, size_t nb_traced_syscalls)
++static int start_arch_section(struct sock_fprog *program, uint32_t arch, size_t nb_traced_syscalls,
++			size_t nb_sigsys_handlers)
+ {
+ 	const size_t arch_offset    = offsetof(struct seccomp_data, arch);
+ 	const size_t syscall_offset = offsetof(struct seccomp_data, nr);
+ 	const size_t section_length = LENGTH_END_SECTION +
+-					nb_traced_syscalls * LENGTH_TRACE_SYSCALL;
++					nb_traced_syscalls * LENGTH_TRACE_SYSCALL +
++					nb_sigsys_handlers * LENGTH_TRACE_SIGSYS;
+ 	int status;
+ 
+ 	/* Sanity checks.  */
+@@ -257,6 +294,7 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
+ 
+ 	struct sock_fprog program = { .len = 0, .filter = NULL };
+ 	size_t nb_traced_syscalls;
++	size_t nb_sigsys_handlers;
+ 	size_t i, j, k;
+ 	int status;
+ 
+@@ -269,6 +307,7 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
+ 		word_t syscall;
+ 
+ 		nb_traced_syscalls = 0;
++		nb_sigsys_handlers = 0;
+ 
+ 		/* Pre-compute the number of traced syscalls for this architecture.  */
+ 		for (j = 0; j < seccomp_archs[i].nb_abis; j++) {
+@@ -277,10 +316,14 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
+ 				if (syscall != SYSCALL_AVOIDER)
+ 					nb_traced_syscalls++;
+ 			}
++
++			if (detranslate_sysnum(seccomp_archs[i].abis[j], PR_rt_sigaction) != SYSCALL_AVOIDER)
++				nb_sigsys_handlers++;
+ 		}
+ 
+ 		/* Filter: if handled architecture */
+-		status = start_arch_section(&program, seccomp_archs[i].value, nb_traced_syscalls);
++		status = start_arch_section(&program, seccomp_archs[i].value, nb_traced_syscalls,
++					nb_sigsys_handlers);
+ 		if (status < 0)
+ 			goto end;
+ 
+@@ -296,10 +339,18 @@ static int set_seccomp_filters(const FilteredSysnum *sysnums)
+ 				if (status < 0)
+ 					goto end;
+ 			}
++
++			syscall = detranslate_sysnum(seccomp_archs[i].abis[j], PR_rt_sigaction);
++			if (syscall == SYSCALL_AVOIDER)
++				continue;
++
++			status = add_trace_sigsys_handler(&program, syscall);
++			if (status < 0)
++				goto end;
+ 		}
+ 
+ 		/* Filter: allow untraced syscalls for this architecture */
+-		status = end_arch_section(&program, nb_traced_syscalls);
++		status = end_arch_section(&program, nb_traced_syscalls, nb_sigsys_handlers);
+ 		if (status < 0)
+ 			goto end;
+ 	}
+diff --git a/src/tracee/event.c b/src/tracee/event.c
+index bdd23a9..e3e62fc 100644
+--- a/src/tracee/event.c
++++ b/src/tracee/event.c
+@@ -825,6 +825,7 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+ 			 * is only used to notify the tracer.  */
+ 			if (tracee->sigstop == SIGSTOP_IGNORED) {
+ 				tracee->sigstop = SIGSTOP_ALLOWED;
++				unblock_sigsys(tracee);
+ 				signal = 0;
+ 			}
+ 			break;
+@@ -833,6 +834,12 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+ 			siginfo_t siginfo = {};
+ 			ptrace(PTRACE_GETSIGINFO, tracee->pid, NULL, &siginfo);
+ 			if (siginfo.si_code == SYS_SECCOMP) {
++				bool recovered = recover_sigsys_handler(tracee, &tracee_status);
++
++				/* It was killed in the meantime.  */
++				if (!WIFSTOPPED(tracee_status) || (tracee_status >> 8) != SIGSYS)
++					return handle_tracee_event(tracee, tracee_status);
++
+ 				/* A filter that raises SIGSYS cancels the syscall
+ 				 * (SECCOMP_RET_TRAP skips it), so the sysenter stop
+ 				 * that otherwise follows a PTRACE_EVENT_SECCOMP stop
+@@ -877,6 +884,13 @@ int handle_tracee_event(Tracee *tracee, int tracee_status)
+ 					tracee->skip_next_seccomp_signal = false;
+ 					tracee->restore_sysarg1_after_sigsys = false;
+ 					signal = 0;
++				} else if (siginfo.si_errno != 0) {
++					/* The data of the filter's SECCOMP_RET_TRAP.
++					 * Android's policy leaves it at 0, whereas
++					 * Chromium's sandbox, which Firefox uses too,
++					 * numbers its traps from 1: this one isn't
++					 * Android's, and the tracee waits for it.  */
++					signal = deliver_seccomp_event(tracee, recovered);
+ 				} else {
+ 					signal = handle_seccomp_event(tracee);
+ 				}
+diff --git a/src/tracee/seccomp.c b/src/tracee/seccomp.c
+index ab9d4a1..78b3cd0 100644
+--- a/src/tracee/seccomp.c
++++ b/src/tracee/seccomp.c
+@@ -1,6 +1,12 @@
+ #include <errno.h>     /* E*, */
+ #include <signal.h>    /* SIGSYS, */
+ #include <unistd.h>    /* getpgid, */
++#include <fcntl.h>     /* open(2), */
++#include <inttypes.h>  /* PRIu64, */
++#include <stdlib.h>    /* strtoull(3), */
++#include <sys/ptrace.h> /* ptrace(2), */
++#include <linux/ptrace.h> /* PTRACE_GETSIGMASK, */
++#include <sys/wait.h>  /* waitpid(2), */
+ #include <utime.h>     /* utimbuf, */
+ #include <sys/vfs.h>   /* statfs64 */
+ #include <string.h>    /* memset   */
+@@ -132,6 +138,241 @@ int handle_seccomp_event(Tracee* tracee)
+ 	return handle_seccomp_event_common(tracee);
+ }
+ 
++/**
++ * Remember the handler @tracee is about to install for SIGSYS with
++ * rt_sigaction(2), see recover_sigsys_handler().
++ */
++void remember_sigsys_handler(Tracee *tracee)
++{
++	const size_t size = 3 * sizeof_word(tracee) + 8;
++	struct sigsys_handler handler = {};
++	word_t address;
++
++	if ((int) peek_reg(tracee, CURRENT, SYSARG_1) != SIGSYS)
++		return;
++
++	address = peek_reg(tracee, CURRENT, SYSARG_2);
++	if (address == 0 || read_data(tracee, handler.action, address, size) < 0)
++		return;
++
++	/* The function comes first in all the supported ABIs: SIG_DFL
++	 * and SIG_IGN are none.  */
++	for (size_t i = 0; i < sizeof_word(tracee); i++) {
++		if (handler.action[i] > (i == 0 ? 1 : 0))
++			handler.installed = true;
++	}
++
++	*tracee->sigsys = handler;
++}
++
++/**
++ * Tell whether the kernel still has a handler of @tracee for SIGSYS.
++ */
++static bool has_sigsys_handler(const Tracee *tracee)
++{
++	char content[4096];
++	char path[64];
++	char *line;
++	ssize_t size;
++	int fd;
++
++	snprintf(path, sizeof(path), "/proc/%d/status", tracee->pid);
++	fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return true;
++	size = read(fd, content, sizeof(content) - 1);
++	close(fd);
++	if (size <= 0)
++		return true;
++	content[size] = '\0';
++
++	line = strstr(content, "SigCgt:");
++	return line == NULL
++		|| (strtoull(line + strlen("SigCgt:"), NULL, 16) & (1ULL << (SIGSYS - 1))) != 0;
++}
++
++/**
++ * Put back the SIGSYS handler of @tracee if the kernel dropped it.
++ *
++ * A filter that raises SIGSYS while the tracee blocks this signal has
++ * the kernel unblock it and reset its handler: the process is meant to
++ * die.  It doesn't when that filter is Android's, since the tracee
++ * never hears of the signal, but its handler is gone.  This happens in
++ * each thread and child the C library creates: it calls
++ * set_robust_list(2) with all signals blocked.  The sandboxes of
++ * Firefox and Chromium live on this handler.
++ *
++ * @tracee must be stopped by that signal.  It gets the registers, the
++ * instruction pointer and the signal mask it had, so the signal can be
++ * handled as if nothing happened.
++ *
++ * Return true if the handler was put back.  If @tracee was killed in
++ * the meantime, @tracee_status is set to what waitpid(2) reported.
++ */
++bool recover_sigsys_handler(Tracee *tracee, int *tracee_status)
++{
++	const size_t size = 3 * sizeof_word(tracee) + 8;
++	const bool restore_original_regs = tracee->restore_original_regs;
++	const bool regs_were_changed = tracee->_regs_were_changed;
++	struct user_regs_struct former_regs;
++	struct user_regs_struct regs;
++	bool redeliver_sigstop = false;
++	bool recovered = false;
++	uint64_t all_signals = ~0ULL;
++	uint64_t sigmask;
++	word_t address;
++	int nb_stops = 0;
++	int status;
++
++	if (!tracee->sigsys->installed || has_sigsys_handler(tracee))
++		return false;
++
++	if (ptrace(PTRACE_GETSIGMASK, tracee->pid, sizeof(sigmask), &sigmask) < 0)
++		return false;
++
++	memcpy(&former_regs, &tracee->_regs[CURRENT], sizeof(regs));
++	if (fetch_regs(tracee) < 0)
++		goto end;
++	memcpy(&regs, &tracee->_regs[CURRENT], sizeof(regs));
++
++	/* Below the part of the stack the tracee may be using.  */
++	address = (peek_reg(tracee, CURRENT, STACK_POINTER) - 512) & ~(word_t) 15;
++	if (write_data(tracee, address, tracee->sigsys->action, size) < 0)
++		goto end;
++
++	/* Any other signal would be handled with these registers.  */
++	if (ptrace(PTRACE_SETSIGMASK, tracee->pid, sizeof(all_signals), &all_signals) < 0)
++		goto end;
++
++	poke_reg(tracee, INSTR_POINTER, peek_reg(tracee, CURRENT, INSTR_POINTER)
++					- get_systrap_size(tracee));
++	set_sysnum(tracee, PR_rt_sigaction);
++#if defined(ARCH_X86_64)
++	tracee->_regs[CURRENT].rax = tracee->_regs[CURRENT].orig_rax;
++#elif defined(ARCH_X86)
++	tracee->_regs[CURRENT].eax = tracee->_regs[CURRENT].orig_eax;
++#endif
++	poke_reg(tracee, SYSARG_1, SIGSYS);
++	poke_reg(tracee, SYSARG_2, address);
++	poke_reg(tracee, SYSARG_3, 0);
++	poke_reg(tracee, SYSARG_4, sizeof(sigmask));
++	tracee->_regs_were_changed = true;
++	tracee->restore_original_regs = false;
++
++	if (push_specific_regs(tracee, false) == 0) {
++		/* Up to the exit of that syscall, over its enter stop
++		 * and the one of PRoot's own filter.  */
++		while (nb_stops < 2) {
++			if (ptrace(PTRACE_SYSCALL, tracee->pid, NULL, 0) < 0
++			    || waitpid(tracee->pid, &status, __WALL) < 0)
++				break;
++
++			if (!WIFSTOPPED(status)
++			    || (status >> 8) == (SIGTRAP | PTRACE_EVENT_EXIT << 8)) {
++				*tracee_status = status;
++				goto end;
++			}
++
++			if ((status >> 8) == (SIGTRAP | 0x80))
++				nb_stops++;
++			else if (WSTOPSIG(status) == SIGSTOP)
++				redeliver_sigstop = true;
++			else if (WSTOPSIG(status) != SIGTRAP)
++				break;
++		}
++	}
++
++	if (nb_stops == 2 && fetch_regs(tracee) == 0)
++		recovered = ((int) peek_reg(tracee, CURRENT, SYSARG_RESULT) == 0);
++
++	memcpy(&tracee->_regs[CURRENT], &regs, sizeof(regs));
++	tracee->_regs_were_changed = true;
++	(void) push_specific_regs(tracee, false);
++	(void) ptrace(PTRACE_SETSIGMASK, tracee->pid, sizeof(sigmask), &sigmask);
++
++	if (redeliver_sigstop)
++		kill(tracee->pid, SIGSTOP);
++
++	VERBOSE(tracee, 4, "vpid %" PRIu64 ": handler of SIGSYS %s", tracee->vpid,
++		recovered ? "put back" : "lost");
++end:
++	memcpy(&tracee->_regs[CURRENT], &former_regs, sizeof(regs));
++	tracee->_regs_were_changed = regs_were_changed;
++	tracee->restore_original_regs = restore_original_regs;
++	tracee->regs_fetched_at_stop = false;
++	return recovered;
++}
++
++/**
++ * Unblock SIGSYS in the new @tracee, which has to be at its very first
++ * stop, if its process has a handler for this signal.
++ *
++ * recover_sigsys_handler() repairs what a blocked SIGSYS breaks, but
++ * another thread may need the handler before that.  The C library
++ * creates threads and children with all signals blocked, calls
++ * set_robust_list(2) in them, then sets the mask they shall have.
++ */
++void unblock_sigsys(Tracee *tracee)
++{
++	const uint64_t sigsys = 1ULL << (SIGSYS - 1);
++	uint64_t sigmask;
++
++	if (!tracee->sigsys->installed
++	    || ptrace(PTRACE_GETSIGMASK, tracee->pid, sizeof(sigmask), &sigmask) < 0
++	    || (sigmask & sigsys) == 0)
++		return;
++
++	sigmask &= ~sigsys;
++	(void) ptrace(PTRACE_SETSIGMASK, tracee->pid, sizeof(sigmask), &sigmask);
++}
++
++/**
++ * Give the tracee a SIGSYS raised by a filter it installed itself, as
++ * the sandboxes of Firefox and Chromium do: their handler does the
++ * syscall's work in another way, and reads the arguments from the
++ * registers.  So these have to be as the tracee left them.
++ *
++ * If @again, the syscall that raised it is made once more, for its
++ * SIGSYS to be handled then.  This is needed after a call to
++ * recover_sigsys_handler(): the signal can't be delivered anymore.
++ *
++ * Return the signal to be delivered.
++ */
++int deliver_seccomp_event(Tracee *tracee, bool again)
++{
++	/* Reset status so next SIGTRAP | 0x80 is
++	 * recognized as syscall entry.  */
++	tracee->status = 0;
++	tracee->restore_original_regs = false;
++
++#if defined(ARCH_ARM_EABI) || defined(ARCH_ARM64)
++	/* See handle_seccomp_event().  */
++	if (tracee->restore_sysarg1_after_sigsys
++	    && fetch_regs(tracee) == 0
++	    && get_sysnum(tracee, ORIGINAL) == get_sysnum(tracee, CURRENT)) {
++		poke_reg(tracee, SYSARG_1, peek_reg(tracee, ORIGINAL, SYSARG_1));
++		push_specific_regs(tracee, false);
++	}
++#endif
++	tracee->restore_sysarg1_after_sigsys = false;
++
++	if (again && fetch_regs(tracee) == 0) {
++#if defined(ARCH_X86_64)
++		tracee->_regs[CURRENT].orig_rax = tracee->_regs[CURRENT].rax;
++#elif defined(ARCH_X86)
++		tracee->_regs[CURRENT].orig_eax = tracee->_regs[CURRENT].eax;
++#endif
++		poke_reg(tracee, INSTR_POINTER, peek_reg(tracee, CURRENT, INSTR_POINTER)
++						- get_systrap_size(tracee));
++		tracee->_regs_were_changed = true;
++		push_specific_regs(tracee, false);
++		return 0;
++	}
++
++	VERBOSE(tracee, 4, "delivering SIGSYS of the tracee's own filter");
++	return SIGSYS;
++}
++
+ void fix_and_restart_enosys_syscall(Tracee* tracee)
+ {
+ 	/* Reset tracee state so we're not handling syscall exit */
+diff --git a/src/tracee/seccomp.h b/src/tracee/seccomp.h
+index 61d9c1c..e0e606c 100644
+--- a/src/tracee/seccomp.h
++++ b/src/tracee/seccomp.h
+@@ -19,4 +19,8 @@ struct compat_statfs {
+ void restart_syscall_after_seccomp(Tracee* tracee);
+ void set_result_after_seccomp(Tracee *tracee, word_t result);
+ int handle_seccomp_event(Tracee* tracee);
++int deliver_seccomp_event(Tracee *tracee, bool again);
++void remember_sigsys_handler(Tracee *tracee);
++void unblock_sigsys(Tracee *tracee);
++bool recover_sigsys_handler(Tracee *tracee, int *tracee_status);
+ void fix_and_restart_enosys_syscall(Tracee* tracee);
+diff --git a/src/tracee/tracee.c b/src/tracee/tracee.c
+index 2de55bb..33b4d54 100644
+--- a/src/tracee/tracee.c
++++ b/src/tracee/tracee.c
+@@ -37,6 +37,7 @@
+ #include <inttypes.h>   /* PRI*, */
+ 
+ #include "tracee/tracee.h"
++#include "tracee/seccomp.h"
+ #include "tracee/reg.h"
+ #include "tracee/mem.h"
+ #include "path/binding.h"
+@@ -199,8 +200,10 @@ Tracee *new_dummy_tracee(TALLOC_CTX *context)
+ 	tracee->fs = talloc_zero(tracee, FileSystemNameSpace);
+ 	tracee->heap = talloc_zero(tracee, Heap);
+ 	tracee->netlink_fds = new_netlink_fds(tracee);
++	tracee->sigsys = talloc_zero(tracee, struct sigsys_handler);
+ 	tracee->auxv_fd = -1;
+-	if (tracee->fs == NULL || tracee->heap == NULL || tracee->netlink_fds == NULL)
++	if (tracee->fs == NULL || tracee->heap == NULL || tracee->netlink_fds == NULL
++	    || tracee->sigsys == NULL)
+ 		goto no_mem;
+ 
+ 	return tracee;
+@@ -955,6 +958,23 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
+ 	if (status < 0)
+ 		return status;
+ 
++	/* If CLONE_SIGHAND is set, the calling process and the child
++	 * process share the same table of signal handlers.  [...]
++	 *
++	 * If CLONE_SIGHAND is not set, the child process inherits a
++	 * copy of the signal handlers of the calling process at the
++	 * time of the clone call.
++	 *
++	 * -- clone(2) man-page  */
++	if ((clone_flags & CLONE_SIGHAND) != 0) {
++		TALLOC_FREE(child->sigsys);
++		child->sigsys = talloc_reference(child, parent->sigsys);
++		if (child->sigsys == NULL)
++			return -ENOMEM;
++	}
++	else
++		*child->sigsys = *parent->sigsys;
++
+ 	/* The path to the executable is unshared only once the child
+ 	 * process does a call to execve(2).  */
+ 	child->exe = talloc_reference(child, parent->exe);
+@@ -980,6 +1000,7 @@ static int attach_child(Tracee *parent, word_t clone_flags, pid_t pid)
+ 
+ 		/* This SIGSTOP was its first stop.  */
+ 		restore_child_regs_after_seccomp(child);
++		unblock_sigsys(child);
+ 
+ 		/* Notify its ptracer if it is ready to be traced.  */
+ 		if (child->as_ptracee.ptracer != NULL) {
+diff --git a/src/tracee/tracee.h b/src/tracee/tracee.h
+index 4892165..b833f4c 100644
+--- a/src/tracee/tracee.h
++++ b/src/tracee/tracee.h
+@@ -80,6 +80,13 @@ typedef struct {
+ } Heap;
+ 
+ /* Information related to a tracee process. */
++/* What rt_sigaction(2) was last given for SIGSYS, in the layout of the
++ * tracee's ABI.  */
++struct sigsys_handler {
++	bool installed;
++	uint8_t action[32];
++};
++
+ typedef struct tracee {
+ 	/**********************************************************************
+ 	 * Private resources                                                  *
+@@ -164,6 +171,11 @@ typedef struct tracee {
+ 	 * see syscall/socket.c.  */
+ 	uint32_t *recv_name_sizes;
+ 
++	/* The SIGSYS handler this process installed, shared by the
++	 * tracees that share their signal handlers (CLONE_SIGHAND), see
++	 * recover_sigsys_handler().  */
++	struct sigsys_handler *sigsys;
++
+ 	/* Support for ptrace emulation (tracer side).  */
+ 	struct {
+ 		size_t nb_ptracees;
+-- 
+2.50.1 (Apple Git-155)
+

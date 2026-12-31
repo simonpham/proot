@@ -1,15 +1,18 @@
 #!/bin/bash
-# Builds PRoot and its loader for Android, from the sources in src/, into
-# jniLibs/<abi>/ as libproot.so and libproot-loader.so, the names Android
-# installs into an app's nativeLibraryDir.
+# Builds PRoot and its loader for Android, from the sources in src/ and the
+# changes in patches/, into jniLibs/<abi>/ as libproot.so and
+# libproot-loader.so, the names Android installs into an app's
+# nativeLibraryDir.
 #
-# Needs: Linux, the Android NDK r23c (NDK=... or ~/Android/Sdk/ndk/23.2.8568313),
-# python3, make. talloc is built as a static library and linked in.
+# Needs: Linux or macOS, the Android NDK r23c (NDK=... or
+# ~/Android/Sdk/ndk/23.2.8568313), python3, make. talloc is built as a static
+# library and linked in.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 NDK="${NDK:-$HOME/Android/Sdk/ndk/23.2.8568313}"
-BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+case "$(uname)" in Darwin) host=darwin-x86_64 ;; *) host=linux-x86_64 ;; esac
+BIN="$NDK/toolchains/llvm/prebuilt/$host/bin"
 API=24
 PROOT_SRC="$HERE/src/proot-313522956f1b.tar.gz"
 TALLOC_SRC="$HERE/src/talloc-2.4.3.tar.gz"
@@ -54,19 +57,24 @@ for target in aarch64:arm64-v8a armv7a:armeabi-v7a x86_64:x86_64; do
   # PRoot at it at run time).
   rm -rf "$WORK/proot" && mkdir "$WORK/proot"
   tar -xzf "$PROOT_SRC" -C "$WORK/proot" --strip-components=1
+  for change in "$HERE"/patches/*.patch; do
+    patch -s -p1 -d "$WORK/proot" < "$change"
+  done
   (
     cd "$WORK/proot/src"
+    # Not git: it would put the version of whatever repository this is in.
     # 16 KB pages: Android 15 and later run on devices with them, and Play
     # requires ELF segments aligned to match.
     CFLAGS="-I$static/include" \
       LDFLAGS="-L$static/lib -Wl,-z,max-page-size=16384" \
       LOADER_LDFLAGS="-Wl,-z,max-page-size=16384" make -s \
       CC="$cc" STRIP="$BIN/llvm-strip" OBJCOPY="$BIN/llvm-objcopy" \
-      OBJDUMP="$BIN/llvm-objdump" PROOT_UNBUNDLE_LOADER=. proot loader >/dev/null
+      OBJDUMP="$BIN/llvm-objdump" PROOT_UNBUNDLE_LOADER=. GIT=false proot loader >/dev/null
     out="$HERE/jniLibs/$abi"
     mkdir -p "$out"
     "$BIN/llvm-strip" -o "$out/libproot.so" proot
     "$BIN/llvm-strip" -o "$out/libproot-loader.so" loader/loader
+    chmod 644 "$out"/*.so
   )
   echo "built $abi"
 done
