@@ -19,6 +19,8 @@ Each ABI has `libproot.so`, the PRoot program, and `libproot-loader.so`, the sma
 
 `patches/0001` lets programs have a sandbox of their own, as Firefox does. Such a sandbox has the kernel send the program the signal `SIGSYS` for some system calls, and the program answers them itself. Android stops the calls it doesn't allow with the same signal. PRoot took all of them for Android's, so the processes that draw Firefox's pages crashed. Now it passes on the ones that are the program's own, and keeps the program's handler from getting lost.
 
+`patches/0002` ends the programs when Android kills PRoot, as it does when an app has more than 32 processes. PRoot can't end them itself then. Before, they stayed without working: some kept the processor busy, and the Terminal they were in never closed.
+
 ## Build
 
 On Linux or macOS, with the NDK r23c at `~/Android/Sdk/ndk/23.2.8568313` (or `NDK=...`), `python3` and `make`:
